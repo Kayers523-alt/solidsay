@@ -247,6 +247,205 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Shared Portable Formatting & Encoding Helpers                      */
+  /* ------------------------------------------------------------------ */
+  const EXPORTERS_VERSION = "2.0.0";
+
+  function uint8ToBase64(u8) {
+    if (typeof Buffer !== "undefined" && typeof Buffer.from === "function") {
+      return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString("base64");
+    }
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + chunk, u8.length)));
+    }
+    return btoa(bin);
+  }
+
+  function slugifyName(str, fallback) {
+    const base = String(str || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    return base || fallback || "design";
+  }
+
+  function sanitizeStepString(str) {
+    return String(str || "")
+      .replace(/°/g, "deg")
+      .replace(/[×]/g, "x")
+      .replace(/[—–−]/g, "-")
+      .replace(/·/g, ".")
+      .replace(/[^\x20-\x7E]/g, "_")
+      .replace(/'/g, "''");
+  }
+
+  function fmtStepNum(n) {
+    const v = (typeof n === "number" && isFinite(n)) ? n : 0;
+    const clean = Math.abs(v) < 5e-7 ? 0 : v;
+    return clean.toFixed(6);
+  }
+
+  function sanitizePdfText(str) {
+    return String(str == null ? "" : str)
+      .replace(/°C/g, "degC")
+      .replace(/°/g, " deg")
+      .replace(/[µμ]/g, "u")
+      .replace(/Ω/g, "Ohm")
+      .replace(/²/g, "^2")
+      .replace(/³/g, "^3")
+      .replace(/\s*·\s*/g, " | ")
+      .replace(/—/g, " -- ")
+      .replace(/[–−]/g, "-")
+      .replace(/±/g, "+/-")
+      .replace(/×/g, "x")
+      .replace(/≤/g, "<=")
+      .replace(/≥/g, ">=")
+      .replace(/→/g, "->")
+      .replace(/←/g, "<-")
+      .replace(/θ/g, "theta")
+      .replace(/Δ/g, "d")
+      .replace(/η/g, "eta")
+      .replace(/ρ/g, "rho")
+      .replace(/√/g, "sqrt")
+      .replace(/✓/g, "[OK]")
+      .replace(/✗/g, "[FAIL]")
+      .replace(/…/g, "...")
+      .replace(/[^\x20-\x7E]/g, "");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Genuine Offline STEP Exporter (ISO 10303-21 AP214 FACETED_BREP)    */
+  /* ------------------------------------------------------------------ */
+  function exportSTEP(design, result) {
+    const mesh = P.buildDesignMesh(design);
+    const check = P.checkMesh(mesh);
+    const d = mesh.design || design || {};
+    const rawName = (d && (d.presetName || d.name || d.gen)) || "SolidSay_Design";
+    const stepName = sanitizeStepString(rawName);
+    const fileBase = slugifyName(rawName, "solidsay-design");
+    const isoNow = new Date().toISOString().replace(/\.\d+Z$/, "");
+
+    const lines = [];
+    lines.push("ISO-10303-21;");
+    lines.push("HEADER;");
+    lines.push("FILE_DESCRIPTION(('SolidSay AP214 Faceted B-Rep CAD Export'),'2;1');");
+    lines.push("FILE_NAME('" + sanitizeStepString(fileBase + ".step") + "','" + isoNow + "',('SolidSay User'),('SolidSay Offline Studio'),'SolidSay v" + EXPORTERS_VERSION + "','SolidSay Exporters','');");
+    lines.push("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));");
+    lines.push("ENDSEC;");
+    lines.push("DATA;");
+
+    let nextId = 1;
+    function add(stmt) {
+      const id = nextId++;
+      lines.push("#" + id + "=" + stmt + ";");
+      return id;
+    }
+
+    // AP214 Product & Context Boilerplate
+    const appCtx = add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')");
+    add("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#" + appCtx + ")");
+    const prodCtx = add("PRODUCT_CONTEXT('',#" + appCtx + ",'mechanical')");
+    const prod = add("PRODUCT('" + stepName + "','" + stepName + "','',(#" + prodCtx + "))");
+    const prodDefForm = add("PRODUCT_DEFINITION_FORMATION('1','',#" + prod + ")");
+    const prodDefCtx = add("PRODUCT_DEFINITION_CONTEXT('part definition',#" + appCtx + ",'design')");
+    const prodDef = add("PRODUCT_DEFINITION('design','',#" + prodDefForm + ",#" + prodDefCtx + ")");
+    const prodDefShape = add("PRODUCT_DEFINITION_SHAPE('','',#" + prodDef + ")");
+
+    // Units (millimetres, radians, steradians) & 3D Geometric Representation Context
+    const lenUnit = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    const angUnit = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+    const solidAngUnit = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
+    const uncert = add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#" + lenUnit + ",'distance_accuracy_value','confusion accuracy')");
+    const geomCtx = add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#" + uncert + "))GLOBAL_UNIT_ASSIGNED_CONTEXT((#" + lenUnit + ",#" + angUnit + ",#" + solidAngUnit + "))REPRESENTATION_CONTEXT('" + stepName + "','3D'))");
+
+    const brepRefs = [];
+    let totalFaces = 0;
+    let totalVertices = 0;
+
+    mesh.shells.forEach((shell, shellIdx) => {
+      const pos = shell.positions;
+      const idx = shell.indices;
+      if (!pos || !idx || idx.length < 3) return;
+
+      const roleLabel = sanitizeStepString((shell.role || "body") + "_" + shellIdx);
+      const vertCount = pos.length / 3;
+      const pointCache = Object.create(null);
+      const vertToPointId = new Int32Array(vertCount);
+
+      for (let v = 0; v < vertCount; v++) {
+        const vx = pos[v * 3];
+        const vy = pos[v * 3 + 1];
+        const vz = pos[v * 3 + 2];
+        const sx = fmtStepNum(vx);
+        const sy = fmtStepNum(vy);
+        const sz = fmtStepNum(vz);
+        const key = sx + "," + sy + "," + sz;
+        let pid = pointCache[key];
+        if (!pid) {
+          pid = add("CARTESIAN_POINT('',(" + sx + "," + sy + "," + sz + "))");
+          pointCache[key] = pid;
+          totalVertices++;
+        }
+        vertToPointId[v] = pid;
+      }
+
+      const faceRefs = [];
+      for (let t = 0; t < idx.length; t += 3) {
+        const i0 = idx[t];
+        const i1 = idx[t + 1];
+        const i2 = idx[t + 2];
+        const p0 = vertToPointId[i0];
+        const p1 = vertToPointId[i1];
+        const p2 = vertToPointId[i2];
+        if (p0 === p1 || p1 === p2 || p2 === p0) continue;
+
+        // Guard against degenerate zero-area triangles
+        const ax = pos[i0 * 3], ay = pos[i0 * 3 + 1], az = pos[i0 * 3 + 2];
+        const ux = pos[i1 * 3] - ax, uy = pos[i1 * 3 + 1] - ay, uz = pos[i1 * 3 + 2] - az;
+        const vx = pos[i2 * 3] - ax, vy = pos[i2 * 3 + 1] - ay, vz = pos[i2 * 3 + 2] - az;
+        const cx = uy * vz - uz * vy;
+        const cy = uz * vx - ux * vz;
+        const cz = ux * vy - uy * vx;
+        if ((cx * cx + cy * cy + cz * cz) < 1e-24) continue;
+
+        const loopId = add("POLY_LOOP('',(#" + p0 + ",#" + p1 + ",#" + p2 + "))");
+        const boundId = add("FACE_OUTER_BOUND('',#" + loopId + ",.T.)");
+        const faceId = add("FACE('',(#" + boundId + "))");
+        faceRefs.push("#" + faceId);
+        totalFaces++;
+      }
+
+      if (faceRefs.length > 0) {
+        const closedShellId = add("CLOSED_SHELL('" + roleLabel + "',(" + faceRefs.join(",") + "))");
+        const brepId = add("FACETED_BREP('" + roleLabel + "',#" + closedShellId + ")");
+        brepRefs.push("#" + brepId);
+      }
+    });
+
+    const shapeRep = add("FACETED_BREP_SHAPE_REPRESENTATION('" + stepName + "',(" + brepRefs.join(",") + "),#" + geomCtx + ")");
+    add("SHAPE_DEFINITION_REPRESENTATION(#" + prodDefShape + ",#" + shapeRep + ")");
+
+    lines.push("ENDSEC;");
+    lines.push("END-ISO-10303-21;");
+
+    const text = lines.join("\n") + "\n";
+    const bytes = new TextEncoder().encode(text);
+
+    return {
+      text: text,
+      bytes: bytes,
+      shellCount: brepRefs.length,
+      faceCount: totalFaces,
+      vertexCount: totalVertices,
+      schema: "AP214",
+      isWatertight: !!check.watertight
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
   /* iOS AR Quick Look USDZ Exporter (True 0.001 Scale, 512x512 Bake)   */
   /* ------------------------------------------------------------------ */
   function bakeThermalGrid512(result, design) {
@@ -270,6 +469,40 @@
       }
     }
     return { width: width, height: height, data: buf };
+  }
+
+  function bakeThermalHeatmapPNG(result, design, size) {
+    const dim = size || 128;
+    const buf = new Uint8Array(dim * dim * 4);
+    const d = (result && result.design) || design || {};
+    const lo = isFinite(d.amb) ? d.amb : 25;
+    const plateMax = (result && isFinite(result.plateMax)) ? result.plateMax : ((result && isFinite(result.peak)) ? result.peak : lo + 5);
+    const hi = Math.max(plateMax, lo + 1);
+    const gridN = (result && result.nx) || 32;
+    const active = result && result.active;
+
+    for (let y = 0; y < dim; y++) {
+      for (let x = 0; x < dim; x++) {
+        const gx = Math.min(gridN - 1, Math.floor((x / dim) * gridN));
+        const gz = Math.min(gridN - 1, Math.floor((y / dim) * gridN));
+        const cell = gz * gridN + gx;
+        const idx = (y * dim + x) * 4;
+        if (active && active[cell] === 0) {
+          buf[idx] = 28;
+          buf[idx + 1] = 20;
+          buf[idx + 2] = 24;
+          buf[idx + 3] = 255;
+        } else {
+          const val = (result && result.grid) ? result.grid[cell] : lo;
+          const col = T.tempColor(val, lo, hi);
+          buf[idx] = Math.round(col[0] * 255);
+          buf[idx + 1] = Math.round(col[1] * 255);
+          buf[idx + 2] = Math.round(col[2] * 255);
+          buf[idx + 3] = 255;
+        }
+      }
+    }
+    return encodeRawPNG(buf, dim, dim);
   }
 
   // Pure JS uncompressed PNG encoder for 512x512 RGBA
@@ -451,7 +684,8 @@
     };
   }
 
-  function storeZip(files) {
+  function storeZip(files, opts) {
+    const align64 = !(opts && opts.align64 === false);
     const enc = new TextEncoder();
     const parts = [], central = [];
     let offset = 0;
@@ -472,10 +706,15 @@
 
     files.forEach((f, fi) => {
       const nameB = enc.encode(f.name);
-      const crc = crc32(f.data);
+      const data = (f.data instanceof Uint8Array)
+        ? f.data
+        : (typeof f.data === "string"
+          ? enc.encode(f.data)
+          : (f.data instanceof ArrayBuffer ? new Uint8Array(f.data) : new Uint8Array(0)));
+      const crc = crc32(data);
       let extraLen = 0;
       // 64-byte alignment for USDZ file contents
-      if (fi === 0) {
+      if (align64 && fi === 0) {
         const rem = (30 + nameB.length) % 64;
         extraLen = rem === 0 ? 0 : 64 - rem;
       }
@@ -483,25 +722,25 @@
       lh.setUint32(0, 0x04034b50, true);
       lh.setUint16(4, 20, true);
       lh.setUint32(14, crc, true);
-      lh.setUint32(18, f.data.length, true);
-      lh.setUint32(22, f.data.length, true);
+      lh.setUint32(18, data.length, true);
+      lh.setUint32(22, data.length, true);
       lh.setUint16(26, nameB.length, true);
       lh.setUint16(28, extraLen, true);
 
-      parts.push(new Uint8Array(lh.buffer), nameB, new Uint8Array(extraLen), f.data);
+      parts.push(new Uint8Array(lh.buffer), nameB, new Uint8Array(extraLen), data);
 
       const ch = new DataView(new ArrayBuffer(46));
       ch.setUint32(0, 0x02014b50, true);
       ch.setUint16(4, 20, true);
       ch.setUint16(6, 20, true);
       ch.setUint32(16, crc, true);
-      ch.setUint32(20, f.data.length, true);
-      ch.setUint32(24, f.data.length, true);
+      ch.setUint32(20, data.length, true);
+      ch.setUint32(24, data.length, true);
       ch.setUint16(28, nameB.length, true);
       ch.setUint32(42, offset, true);
 
       central.push(new Uint8Array(ch.buffer), nameB);
-      offset += 30 + nameB.length + extraLen + f.data.length;
+      offset += 30 + nameB.length + extraLen + data.length;
     });
 
     let cenSize = 0;
@@ -520,6 +759,212 @@
     let p = 0;
     all.forEach(a => { out.set(a, p); p += a.length; });
     return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Batch Multi-Format ZIP Exporter                                    */
+  /* ------------------------------------------------------------------ */
+  function csvEscape(val) {
+    if (val === null || val === undefined) return "";
+    const s = String(val);
+    if (/[",\r\n]/.test(s)) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  }
+
+  function exportBatchZip(items, formats, opts) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error("exportBatchZip requires a non-empty items array");
+    }
+    const SUPPORTED = { stl: true, step: true, usdz: true, ctm: true, pdf: true, gist: true };
+    const rawFormats = (Array.isArray(formats) && formats.length > 0) ? formats : ["stl", "step", "ctm"];
+    const reqFormats = [];
+    rawFormats.forEach(fmt => {
+      const k = String(fmt || "").toLowerCase().trim();
+      if (SUPPORTED[k] && reqFormats.indexOf(k) === -1) reqFormats.push(k);
+    });
+    if (reqFormats.length === 0) {
+      throw new Error("exportBatchZip: no supported formats requested");
+    }
+
+    const enc = new TextEncoder();
+    const entries = [];
+    const manifestItems = [];
+    const usedSlugs = Object.create(null);
+
+    const csvHeader = [
+      "name",
+      "slug",
+      "generator",
+      "width_mm",
+      "depth_mm",
+      "power_w",
+      "mass_g",
+      "bom_usd",
+      "peak_tj_display",
+      "peak_tj_capped_c",
+      "theta_ja_c_w",
+      "has_copper",
+      "ir_drop_mv",
+      "ir_drop_pct",
+      "step_shells",
+      "step_faces",
+      "files"
+    ];
+    const csvLines = [csvHeader.join(",")];
+
+    items.forEach((item, idx) => {
+      if (!item || !item.design) {
+        throw new Error("exportBatchZip: item at index " + idx + " is missing design");
+      }
+      const rawName = item.name || item.design.presetName || item.design.gen || ("design-" + (idx + 1));
+      const baseSlug = slugifyName(rawName, "design-" + (idx + 1));
+      let slug = baseSlug;
+      if (usedSlugs[slug]) {
+        let suffix = 2;
+        while (usedSlugs[baseSlug + "-" + suffix]) suffix++;
+        slug = baseSlug + "-" + suffix;
+      }
+      usedSlugs[slug] = true;
+
+      const res = item.result || T.solveThermal(item.design);
+      const d = (res && res.design) || item.design;
+      const elRes = item.elecResult !== undefined
+        ? item.elecResult
+        : (EL && EL.solveElectrical ? EL.solveElectrical(d, res) : null);
+
+      const mesh = P.buildDesignMesh(d);
+      const mass = P.massReport ? P.massReport(mesh) : {
+        volumeCm3: 0,
+        massFdmG: 0,
+        massAlG: 0,
+        massMetalG: P.heatsinkBodyMassG ? P.heatsinkBodyMassG(d) : 0
+      };
+      const bom = P.estimateBomUSD ? P.estimateBomUSD(d) : { totalUSD: 0, lines: [] };
+      const massG = d.gen === "pcb"
+        ? (mass.massFdmG || 0)
+        : (mass.massMetalG || mass.massAlG || mass.massFdmG || 0);
+
+      const itemFiles = [];
+      let stepShells = "";
+      let stepFaces = "";
+
+      reqFormats.forEach(fmt => {
+        if (fmt === "stl") {
+          const stl = exportSTL(d, res);
+          const fpath = slug + "/" + slug + ".stl";
+          entries.push({ name: fpath, data: new Uint8Array(stl.buffer) });
+          itemFiles.push(fpath);
+        } else if (fmt === "step") {
+          const step = exportSTEP(d, res);
+          const fpath = slug + "/" + slug + ".step";
+          entries.push({ name: fpath, data: step.bytes });
+          itemFiles.push(fpath);
+          stepShells = step.shellCount;
+          stepFaces = step.faceCount;
+        } else if (fmt === "usdz") {
+          const usdz = generateUSDZ(d, res);
+          const fpath = slug + "/" + slug + ".usdz";
+          entries.push({ name: fpath, data: usdz.zip });
+          itemFiles.push(fpath);
+        } else if (fmt === "ctm") {
+          const ctm = exportCTM(d, res, elRes);
+          const fpath = slug + "/" + slug + ".ctm.json";
+          entries.push({ name: fpath, data: enc.encode(JSON.stringify(ctm, null, 2)) });
+          itemFiles.push(fpath);
+        } else if (fmt === "pdf") {
+          const pdfOpts = Object.assign({}, (opts && opts.pdfOptions) || {});
+          if (item.verifiedCert || (opts && opts.verifiedCert)) {
+            pdfOpts.verifiedCert = item.verifiedCert || opts.verifiedCert;
+          }
+          if (opts && opts.license && !pdfOpts.license) {
+            pdfOpts.license = opts.license;
+          }
+          const pdf = generatePDFReport(d, res, null, elRes, pdfOpts);
+          if (pdf && pdf.pdfArrayBuffer) {
+            const fpath = slug + "/" + slug + ".pdf";
+            entries.push({ name: fpath, data: new Uint8Array(pdf.pdfArrayBuffer) });
+            itemFiles.push(fpath);
+          }
+        } else if (fmt === "gist") {
+          const gist = exportGistSnapshot(d, res, elRes);
+          const fpath = slug + "/" + slug + ".gist.json";
+          entries.push({ name: fpath, data: enc.encode(JSON.stringify(gist, null, 2)) });
+          itemFiles.push(fpath);
+        }
+      });
+
+      const tjLimit = (T && T.TJ_MODEL_LIMIT_C) || 200;
+      const peakTjDisplay = (T && T.formatPeakTjShort) ? T.formatPeakTjShort(res.peak) : T.formatPeakTj(res.peak);
+      const peakTjCappedC = isFinite(res.peak) ? +Math.min(res.peak, tjLimit).toFixed(2) : null;
+      const hasCopper = !!(elRes && elRes.hasPowerDelivery && elRes.applicable !== false);
+      const irOver = hasCopper && !!(elRes.overModelLimit || (elRes.worstIrDropMv > elRes.railV * 1000));
+      const irDropMvCell = hasCopper ? (irOver ? ">rail" : elRes.worstIrDropMv.toFixed(2)) : "";
+      const irDropPctCell = hasCopper ? (irOver ? ">100%" : elRes.worstIrDropPct.toFixed(2)) : "";
+
+      manifestItems.push({
+        name: rawName,
+        slug: slug,
+        generator: d.gen,
+        dimensionsMm: { W: d.W, D: d.D },
+        powerW: d.power,
+        massG: +massG.toFixed(2),
+        bomUSD: +bom.totalUSD.toFixed(2),
+        peakTjDisplay: peakTjDisplay,
+        peakTjCappedC: peakTjCappedC,
+        thetaJA: isFinite(res.thetaJA) ? +res.thetaJA.toFixed(3) : null,
+        hasCopper: hasCopper,
+        irDropMv: hasCopper ? (irOver ? null : +elRes.worstIrDropMv.toFixed(2)) : null,
+        irDropPct: hasCopper ? (irOver ? 100 : +elRes.worstIrDropPct.toFixed(2)) : null,
+        stepShells: stepShells === "" ? null : stepShells,
+        stepFaces: stepFaces === "" ? null : stepFaces,
+        files: itemFiles
+      });
+
+      csvLines.push([
+        csvEscape(rawName),
+        csvEscape(slug),
+        csvEscape(d.gen),
+        csvEscape(d.W),
+        csvEscape(d.D),
+        csvEscape(d.power),
+        csvEscape(massG.toFixed(2)),
+        csvEscape(bom.totalUSD.toFixed(2)),
+        csvEscape(peakTjDisplay),
+        csvEscape(peakTjCappedC !== null ? peakTjCappedC.toFixed(2) : ""),
+        csvEscape(isFinite(res.thetaJA) ? res.thetaJA.toFixed(3) : ""),
+        csvEscape(hasCopper ? "true" : "false"),
+        csvEscape(irDropMvCell),
+        csvEscape(irDropPctCell),
+        csvEscape(stepShells),
+        csvEscape(stepFaces),
+        csvEscape(itemFiles.join(";"))
+      ].join(","));
+    });
+
+    const summaryCsv = csvLines.join("\n") + "\n";
+    const fileNames = entries.map(e => e.name).concat(["manifest.json", "summary.csv"]);
+    const manifest = {
+      generator: "SolidSay",
+      version: EXPORTERS_VERSION,
+      createdAt: new Date().toISOString(),
+      formats: reqFormats,
+      itemCount: manifestItems.length,
+      items: manifestItems,
+      files: fileNames
+    };
+
+    entries.push({ name: "manifest.json", data: enc.encode(JSON.stringify(manifest, null, 2)) });
+    entries.push({ name: "summary.csv", data: enc.encode(summaryCsv) });
+
+    const zipBytes = storeZip(entries, { align64: false });
+    return {
+      bytes: zipBytes,
+      files: fileNames,
+      manifest: manifest,
+      summaryCsv: summaryCsv
+    };
   }
 
   function buildElectricalSummary(design, result, elecResult) {
@@ -651,9 +1096,9 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* PDF Regression Record Builder (jsPDF Integration)                  */
+  /* Engineering PDF Report Builder (jsPDF Integration)                 */
   /* ------------------------------------------------------------------ */
-  function generatePDFReport(design, result, baselineResult, elecResult) {
+  function generatePDFReport(design, result, baselineResult, elecResult, options) {
     let jsPDFClass = null;
     if (typeof window !== "undefined" && window.jspdf && window.jspdf.jsPDF) {
       jsPDFClass = window.jspdf.jsPDF;
@@ -670,126 +1115,450 @@
       return { success: false, error: "jsPDF not loaded" };
     }
 
-    const doc = new jsPDFClass({ orientation: "portrait", unit: "mm", format: "a4" });
-    const d = result.design || design;
-    const net = result.network || T.resistanceNetwork(d, result);
-    const el = elecResult || (EL && EL.solveElectrical ? EL.solveElectrical(d, result) : null);
+    const opts = (options && typeof options === "object") ? options : {};
+    const res = result || T.solveThermal(design);
+    const d = (res && res.design) || design;
+    const net = res.network || T.resistanceNetwork(d, res);
+    const el = (elecResult !== undefined && elecResult !== null)
+      ? elecResult
+      : (EL && EL.solveElectrical ? EL.solveElectrical(d, res) : null);
+    const tjLimit = (T && T.TJ_MODEL_LIMIT_C) || 200;
 
-    // Title & Header
+    // Geometry, mass, and BOM
+    const mesh = P.buildDesignMesh(d);
+    const meshCheck = P.checkMesh(mesh);
+    const mass = P.massReport ? P.massReport(mesh) : {
+      volumeCm3: 0,
+      massFdmG: 0,
+      massAlG: 0,
+      massMetalG: P.heatsinkBodyMassG ? P.heatsinkBodyMassG(d) : 0
+    };
+    const bom = P.estimateBomUSD ? P.estimateBomUSD(d) : { totalUSD: 0, lines: [] };
+
+    // Normalize optional license (accepts raw payload or VerificationResult)
+    const rawLic = opts.license;
+    const licPayload = rawLic ? (rawLic.payload || rawLic) : null;
+    const licTier = (licPayload && licPayload.tier) ? String(licPayload.tier) : null;
+    const licOrg = (licPayload && licPayload.org) ? String(licPayload.org) : null;
+    const licSeats = (licPayload && licPayload.seats) ? licPayload.seats : null;
+    const licDemo = !!(licPayload && licPayload.demo);
+
+    const doc = new jsPDFClass({ orientation: "portrait", unit: "mm", format: "a4" });
+    const PAGE_BOTTOM = 272;
+    const PAGE_TOP = 20;
+    let y = 20;
+
+    function ensureSpace(neededMm) {
+      if (y + neededMm > PAGE_BOTTOM) {
+        doc.addPage();
+        y = PAGE_TOP;
+      }
+    }
+
+    function writeWrapped(text, x, maxWidth, lineH) {
+      const clean = sanitizePdfText(text);
+      const lines = doc.splitTextToSize(clean, maxWidth);
+      const lh = lineH || 4.4;
+      lines.forEach(line => {
+        ensureSpace(lh + 1);
+        doc.text(line, x, y);
+        y += lh;
+      });
+    }
+
+    function fmtSafeTjShort(val) {
+      if (typeof val !== "number" || !isFinite(val)) return "N/A";
+      if (T && T.formatPeakTjShort) return sanitizePdfText(T.formatPeakTjShort(val));
+      return val > tjLimit ? ">200 degC" : (val.toFixed(1) + " degC");
+    }
+
+    // 1. Header Banner
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(18);
-    doc.text("SolidSay Thermal & Power-Integrity Audit Card", 20, 25);
+    doc.setFontSize(16);
+    doc.setTextColor(20);
+    doc.text(sanitizePdfText(opts.title || "SolidSay Thermal & Power-Integrity Engineering Report"), 20, y);
+    y += 7;
 
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
+    doc.setFontSize(9);
     doc.setTextColor(100);
-    doc.text("Generated: " + new Date().toISOString() + " · 100% On-Device Compute", 20, 32);
+    doc.text("Generated: " + new Date().toISOString() + " | 100% On-Device Compute", 20, y);
+    y += 5;
 
-    // Baseline vs. Current Box
+    if (licTier) {
+      const licParts = ["License: " + licTier.toUpperCase()];
+      if (licOrg) licParts.push("Org: " + licOrg);
+      if (licSeats) licParts.push("Seats: " + licSeats);
+      if (licDemo) licParts.push("Demo Key");
+      doc.setTextColor(159, 18, 57);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.5);
+      doc.text(sanitizePdfText(licParts.join(" | ")), 20, y);
+      y += 5;
+    }
+
+    // 2. Thermal Verification Summary Box
+    y += 2;
+    ensureSpace(38);
     doc.setDrawColor(200);
     doc.setFillColor(248, 250, 252);
-    doc.rect(20, 38, 170, 35, "FD");
+    doc.rect(20, y, 170, 35, "FD");
 
     doc.setTextColor(20);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.text("Thermal Verification Summary", 25, 46);
+    doc.setFontSize(11);
+    doc.text("Thermal Verification Summary", 25, y + 8);
 
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
-    doc.text("Design: " + (d.presetName || d.gen) + " (" + d.W + " × " + d.D + " mm, " + d.power + " W)", 25, 54);
-    doc.text("Peak Junction (Tj): " + T.formatPeakTj(result.peak), 25, 60);
-    doc.text("θJA (Junction → Ambient): " + result.thetaJA.toFixed(2) + " °C/W", 25, 66);
+    doc.setFontSize(9.5);
+    doc.text(sanitizePdfText("Design: " + (d.presetName || d.gen) + " (" + d.W + " x " + d.D + " mm, " + d.power + " W, Tamb " + d.amb + " degC)"), 25, y + 15);
+    doc.text(sanitizePdfText("Peak Junction (Tj): " + T.formatPeakTj(res.peak)), 25, y + 21);
+    doc.text(sanitizePdfText("thetaJA (Junction -> Ambient): " + (isFinite(res.thetaJA) ? res.thetaJA.toFixed(2) : "0.00") + " degC/W"), 25, y + 27);
 
-    if (baselineResult) {
-      const deltaT = result.peak - baselineResult.peak;
-      const overLimit = result.peak > T.TJ_MODEL_LIMIT_C || baselineResult.peak > T.TJ_MODEL_LIMIT_C;
+    if (baselineResult && typeof baselineResult.peak === "number" && isFinite(baselineResult.peak)) {
+      const overLimit = res.peak > tjLimit || baselineResult.peak > tjLimit;
       doc.setFont("helvetica", "bold");
-      doc.text("Baseline ΔT: " + (deltaT >= 0 ? "+" : "") + deltaT.toFixed(1) + " °C vs. Previous" + (overLimit ? " (model-limit values)" : ""), 110, 60);
+      if (overLimit) {
+        doc.text("Baseline dT: model-limit (>200 degC)", 120, y + 27);
+      } else {
+        const deltaT = res.peak - baselineResult.peak;
+        doc.text("Baseline dT: " + (deltaT >= 0 ? "+" : "") + deltaT.toFixed(1) + " degC vs. Previous", 115, y + 27);
+      }
     }
+    y += 42;
 
-    // Resistance Network Breakdown
+    // 3. 1D Thermal Resistance Network Stackup
+    ensureSpace(16 + net.stages.length * 6);
+    doc.setTextColor(20);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.text("1D Thermal Resistance Network Stackup", 20, 85);
+    doc.setFontSize(11);
+    doc.text("1D Thermal Resistance Network Stackup", 20, y);
+    y += 7;
 
-    let y = 94;
     doc.setFontSize(9);
     doc.setFont("helvetica", "bold");
     doc.text("Stage", 25, y);
-    doc.text("Resistance (°C/W)", 100, y);
-    doc.text("ΔT (°C)", 140, y);
+    doc.text("Resistance (degC/W)", 100, y);
+    doc.text("dT (degC)", 140, y);
     doc.text("Fraction", 165, y);
     y += 2;
     doc.line(20, y, 190, y);
-    y += 6;
+    y += 5;
 
     doc.setFont("helvetica", "normal");
     net.stages.forEach(s => {
-      doc.text(s.label, 25, y);
+      ensureSpace(6);
+      const dtText = (s.dT > tjLimit) ? ">200 degC (limit)" : (s.dT.toFixed(1) + " degC");
+      doc.text(sanitizePdfText(s.label), 25, y);
       doc.text(s.R.toFixed(4), 100, y);
-      doc.text(s.dT.toFixed(1) + " °C", 140, y);
+      doc.text(dtText, 140, y);
       doc.text((s.frac * 100).toFixed(1) + "%", 165, y);
-      y += 6;
+      y += 5.5;
     });
 
-    // Electrical Power-Integrity Screener Breakdown
-    y += 6;
+    // 4. 2D DC Power-Integrity Screener
+    y += 5;
+    ensureSpace(28);
+    doc.setTextColor(20);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
+    doc.setFontSize(11);
     doc.text("2D DC Power-Integrity Screener (Temperature-Coupled)", 20, y);
-    y += 7;
+    y += 6;
     doc.setFont("helvetica", "normal");
     doc.setFontSize(9);
     if (el && el.hasPowerDelivery) {
-      doc.text("Rail: " + el.railV.toFixed(1) + " V · Copper: " + el.copper.copperOz + " oz (" + el.copper.thicknessUm + " µm), W = " + el.copper.traceWidthMm + " mm, " + el.copper.layers + "L, " + el.copper.vias + " vias", 25, y);
+      doc.text(sanitizePdfText("Rail: " + el.railV.toFixed(1) + " V | Copper: " + el.copper.copperOz + " oz (" + el.copper.thicknessUm + " um), W = " + el.copper.traceWidthMm + " mm, " + el.copper.layers + "L, " + el.copper.vias + " vias"), 25, y);
       y += 5;
-      const irPctTxt = (el.worstIrDropMv > el.railV * 1000)
-        ? ">100% of rail — model limit"
+      const irOver = !!(el.overModelLimit || (el.worstIrDropMv > el.railV * 1000));
+      const irPctTxt = irOver
+        ? ">100% of rail -- model limit"
         : (el.worstIrDropPct.toFixed(2) + "% of " + el.railV.toFixed(1) + " V rail");
-      doc.text("Worst IR Drop: " + el.worstIrDropDisplay + " (" + irPctTxt + "; threshold <= 5.0% = " + el.irDropLimitMv.toFixed(0) + " mV)", 25, y);
+      doc.text(sanitizePdfText("Worst IR Drop: " + el.worstIrDropDisplay + " (" + irPctTxt + "; threshold <= 5.0% = " + el.irDropLimitMv.toFixed(0) + " mV)"), 25, y);
       y += 5;
-      doc.text("Worst Current Density: " + el.worstCurrentDensityDisplay + " (A = " + el.copper.crossSectionMm2.toFixed(4) + " mm²; threshold <= 20.0 A/mm²)", 25, y);
+      doc.text(sanitizePdfText("Worst Current Density: " + el.worstCurrentDensityDisplay + " (A = " + el.copper.crossSectionMm2.toFixed(4) + " mm^2; threshold <= 20.0 A/mm^2)"), 25, y);
       y += 5;
-      doc.text("Scope: " + el.disclaimer, 25, y);
-      y += 4;
+      writeWrapped("Scope: " + el.disclaimer, 25, 165, 4.2);
     } else {
       doc.text("Power delivery: no power delivery in this part (copper: null).", 25, y);
-      y += 4;
+      y += 5;
     }
 
-    // Per-Design Local-Residual Verification Box
-    y += 8;
+    // 5. Geometry, Mass & BOM Summary
+    y += 4;
+    ensureSpace(26);
+    doc.setTextColor(20);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.text("Geometry, Mass & BOM Estimate", 20, y);
+    y += 6;
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    doc.text("Mesh: " + meshCheck.shells + " watertight shell(s), " + meshCheck.triangles + " triangles (" + (meshCheck.watertight ? "2-manifold OK" : "check required") + ")", 25, y);
+    y += 5;
+    doc.text("Structural Volume: " + mass.volumeCm3.toFixed(2) + " cm^3 | Metal: " + mass.massMetalG.toFixed(1) + " g | Al 6061: " + mass.massAlG.toFixed(1) + " g | FDM PLA (35%): " + mass.massFdmG.toFixed(1) + " g", 25, y);
+    y += 5;
+    const bomLineSummary = (bom.lines && bom.lines.length > 0)
+      ? (" (" + bom.lines.map(l => l.item + ": $" + l.usd.toFixed(2)).join(", ") + ")")
+      : " (no external thermal parts)";
+    writeWrapped("Estimated Thermal BOM: $" + bom.totalUSD.toFixed(2) + bomLineSummary, 25, 165, 4.4);
+
+    // 6. Embedded Thermal Heatmap PNG
+    if (opts.includeHeatmap !== false) {
+      y += 4;
+      ensureSpace(62);
+      doc.setTextColor(20);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11);
+      doc.text("2D Thermal Field Heatmap", 20, y);
+      y += 5;
+
+      const pngBytes = bakeThermalHeatmapPNG(res, d, 128);
+      const dataUri = "data:image/png;base64," + uint8ToBase64(pngBytes);
+      doc.addImage(dataUri, "PNG", 25, y, 48, 48);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      doc.setTextColor(40);
+      doc.text("Grid: " + (res.nx || 32) + " x " + (res.ny || 32) + " finite-difference plate", 80, y + 8);
+      doc.text("Ambient (min): " + d.amb.toFixed(1) + " degC", 80, y + 15);
+      doc.text("Plate Max: " + fmtSafeTjShort(res.plateMax), 80, y + 22);
+      doc.text("Peak Junction (Tj): " + fmtSafeTjShort(res.peak), 80, y + 29);
+      doc.setFontSize(8.5);
+      doc.setTextColor(90);
+      doc.text("Scale: Blue (cool) -> Cyan -> Green -> Yellow -> Red (hot)", 80, y + 38);
+      doc.text("Dark cells indicate inactive cutouts / voids.", 80, y + 44);
+      y += 53;
+    }
+
+    // 7. Per-Design Local-Residual Verification Box
+    y += 3;
+    ensureSpace(32);
     doc.setDrawColor(52, 211, 153);
     doc.setFillColor(236, 253, 245);
-    doc.rect(20, y, 170, 28, "FD");
+    doc.rect(20, y, 170, 26, "FD");
 
     doc.setTextColor(6, 95, 70);
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(11);
-    doc.text("✓ Per-Design Local-Residual Verification", 25, y + 8);
+    doc.setFontSize(10.5);
+    doc.text("[OK] Per-Design Local-Residual Verification", 25, y + 8);
 
     doc.setFont("helvetica", "normal");
     doc.setFontSize(9);
-    // Cite the local PDE / KCL residuals for THIS design — the real convergence numbers.
-    const lrPct = result.localResidual;
+    const lrPct = res.localResidual;
     const elLrTxt = (el && el.hasPowerDelivery && isFinite(el.localResidual))
-      ? " · Electrical KCL local residual " + EL.formatResidualPct(el.localResidual)
+      ? " | Electrical KCL local residual " + EL.formatResidualPct(el.localResidual)
       : "";
-    doc.text(isFinite(lrPct)
+    doc.text(sanitizePdfText(isFinite(lrPct)
       ? "Thermal FD local residual " + (lrPct * 100).toFixed(4) + "%" + elLrTxt
-      : "No local-residual verification available for this design.", 25, y + 16);
-    doc.text("100% deterministic on-device solve (" + (result.ms ? result.ms.toFixed(1) + " ms" : "local") + ").", 25, y + 22);
+      : "No local-residual verification available for this design."), 25, y + 15);
+    doc.text("100% deterministic on-device solve (" + (res.ms ? res.ms.toFixed(1) + " ms" : "local") + ").", 25, y + 21);
+    y += 32;
 
-    // Footer
-    doc.setTextColor(150);
-    doc.setFontSize(8);
-    doc.text("SolidSay v3 · Commercial Licensing: Free Maker ($0) · Indie ($49/mo) · Verified Report Pack ($99)", 20, 280);
+    // 8. Explicit Design Assumptions
+    let hasAssumptions = false;
+    if (opts.assumptions !== false) {
+      hasAssumptions = true;
+      ensureSpace(22);
+      doc.setTextColor(20);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11);
+      doc.text("Design & Solver Assumptions", 20, y);
+      y += 6;
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(9);
+      doc.text("Thermal Solver Assumptions:", 22, y);
+      y += 4.5;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      doc.setTextColor(50);
+      const tAssump = (T && Array.isArray(T.ASSUMPTIONS)) ? T.ASSUMPTIONS : [];
+      tAssump.forEach((a, i) => {
+        writeWrapped((i + 1) + ". " + a, 25, 165, 4.1);
+      });
+
+      const elAssump = (EL && Array.isArray(EL.ASSUMPTIONS)) ? EL.ASSUMPTIONS : [];
+      if (elAssump.length > 0) {
+        y += 2;
+        ensureSpace(12);
+        doc.setTextColor(20);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9);
+        doc.text("Electrical DC Screener Assumptions:", 22, y);
+        y += 4.5;
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(50);
+        elAssump.forEach((a, i) => {
+          writeWrapped((i + 1) + ". " + a, 25, 165, 4.1);
+        });
+      }
+      y += 3;
+    }
+
+    // 9. Optional Comparison Delta Table
+    let hasComparison = false;
+    if (opts.comparison) {
+      const compRows = Array.isArray(opts.comparison)
+        ? opts.comparison
+        : (opts.comparison.rows || opts.comparison.entries || opts.comparison.items || []);
+      if (Array.isArray(compRows) && compRows.length > 0) {
+        hasComparison = true;
+        ensureSpace(24);
+        doc.setTextColor(20);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(11);
+        doc.text("Design Comparison & Delta Table", 20, y);
+        y += 6;
+
+        doc.setFontSize(8.5);
+        doc.setFont("helvetica", "bold");
+        doc.text("Design", 22, y);
+        doc.text("Peak Tj", 76, y);
+        doc.text("dTj", 104, y);
+        doc.text("Mass (g)", 124, y);
+        doc.text("BOM ($)", 146, y);
+        doc.text("IR Drop", 168, y);
+        y += 2;
+        doc.line(20, y, 190, y);
+        y += 4.5;
+
+        doc.setFont("helvetica", "normal");
+        compRows.forEach((row, idx) => {
+          ensureSpace(6);
+          const rName = sanitizePdfText(row.name || row.designName || ("Variant " + (idx + 1))).slice(0, 28);
+          const rPeak = row.peakTjDisplay
+            ? sanitizePdfText(row.peakTjDisplay).slice(0, 14)
+            : (typeof row.peakTj === "number" ? fmtSafeTjShort(row.peakTj) : "N/A");
+          let rDelta = idx === 0 ? "Baseline" : "N/A";
+          if (idx > 0) {
+            const dVal = (typeof row.deltaTjC === "number")
+              ? row.deltaTjC
+              : (row.deltas && typeof row.deltas.peakTjC === "number" ? row.deltas.peakTjC : null);
+            if (dVal !== null && isFinite(dVal)) {
+              rDelta = (Math.abs(dVal) > tjLimit) ? "limit" : ((dVal >= 0 ? "+" : "") + dVal.toFixed(1) + "C");
+            }
+          }
+          const mVal = typeof row.massG === "number" ? row.massG : (typeof row.mass === "number" ? row.mass : null);
+          const rMass = (mVal !== null && isFinite(mVal)) ? mVal.toFixed(1) : "N/A";
+          const bVal = typeof row.bomUSD === "number" ? row.bomUSD : (typeof row.bom === "number" ? row.bom : null);
+          const rBom = (bVal !== null && isFinite(bVal)) ? ("$" + bVal.toFixed(2)) : "N/A";
+
+          let rIr = "N/A";
+          if (row.hasCopper === false || row.hasPowerDelivery === false || (row.electrical && row.electrical.hasPowerDelivery === false)) {
+            rIr = "N/A";
+          } else if (row.irDropDisplay) {
+            rIr = sanitizePdfText(row.irDropDisplay).slice(0, 14);
+          } else if (row.electrical && row.electrical.worstIrDropShort) {
+            rIr = sanitizePdfText(row.electrical.worstIrDropShort).slice(0, 14);
+          } else if (typeof row.irDropMv === "number" && isFinite(row.irDropMv)) {
+            rIr = row.irDropMv.toFixed(1) + " mV";
+          } else if (typeof row.worstIrDropMv === "number" && isFinite(row.worstIrDropMv)) {
+            rIr = row.worstIrDropMv.toFixed(1) + " mV";
+          }
+
+          doc.text(rName, 22, y);
+          doc.text(rPeak, 76, y);
+          doc.text(rDelta, 104, y);
+          doc.text(rMass, 124, y);
+          doc.text(rBom, 146, y);
+          doc.text(rIr, 168, y);
+          y += 5;
+        });
+        y += 3;
+      }
+    }
+
+    // 10. Optional SolidSay Verified Certificate Section
+    let hasVerifiedCert = false;
+    if (opts.verifiedCert && typeof opts.verifiedCert === "object") {
+      hasVerifiedCert = true;
+      const cert = opts.verifiedCert;
+      ensureSpace(48);
+      doc.setTextColor(20);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11);
+      doc.text("SolidSay Verified Accuracy Certificate", 20, y);
+      y += 6;
+
+      doc.setDrawColor(225, 29, 72);
+      doc.setFillColor(255, 241, 242);
+      const boxStartY = y;
+      doc.rect(20, boxStartY, 170, 38, "FD");
+
+      doc.setTextColor(136, 19, 55);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10);
+      doc.text(cert.verified ? "[VERIFIED] SolidSay Verified Certificate PASS" : "[UNVERIFIED] SolidSay Verification Report", 25, boxStartY + 7);
+
+      doc.setTextColor(30);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      const tbPass = cert.thermoBench ? (cert.thermoBench.pass !== undefined ? cert.thermoBench.pass : cert.thermoBench.allPass) : null;
+      const ebPass = cert.electroBench ? (cert.electroBench.pass !== undefined ? cert.electroBench.pass : cert.electroBench.allPass) : null;
+      doc.text("ThermoBench-5: " + (tbPass === null ? "N/A" : (tbPass ? "PASS" : "FAIL")) + " | ElectroBench-3: " + (ebPass === null ? "N/A" : (ebPass ? "PASS" : "FAIL")), 25, boxStartY + 13);
+
+      if (cert.gridRefinement) {
+        const gr = cert.gridRefinement;
+        const grLine = "Grid Refinement (32^2 vs 64^2): Tj32=" + fmtSafeTjShort(gr.tj32) +
+          ", Tj64=" + fmtSafeTjShort(gr.tj64) +
+          ", dT=" + (isFinite(gr.deltaC) ? gr.deltaC.toFixed(2) + " degC" : "N/A") +
+          " (" + (isFinite(gr.pctDiff) ? gr.pctDiff.toFixed(2) + "%" : "N/A") + ") [" + (gr.pass ? "PASS" : "FAIL") + "]";
+        doc.text(sanitizePdfText(grLine), 25, boxStartY + 19);
+      }
+
+      if (cert.calibration) {
+        const cal = cert.calibration;
+        const calLine = "Calibration: offset=" + (isFinite(cal.offsetC) ? cal.offsetC.toFixed(1) : "0.0") +
+          " degC, derating=" + (isFinite(cal.deratingMarginC) ? cal.deratingMarginC.toFixed(1) : "0.0") +
+          " degC, adjusted Tj=" + fmtSafeTjShort(cal.adjustedTjC);
+        doc.text(sanitizePdfText(calLine), 25, boxStartY + 25);
+      }
+
+      const digestStr = cert.digestSha256 ? String(cert.digestSha256) : "N/A";
+      doc.text(sanitizePdfText("SHA-256 Digest: " + digestStr), 25, boxStartY + 31);
+      y = boxStartY + 42;
+
+      if (cert.summary) {
+        doc.setFontSize(8.5);
+        doc.setTextColor(50);
+        writeWrapped("Summary: " + cert.summary, 22, 168, 4.1);
+      }
+    }
+
+    // 11. Footer & Page Numbers on Every Page
+    const totalPages = typeof doc.getNumberOfPages === "function"
+      ? doc.getNumberOfPages()
+      : (doc.internal && typeof doc.internal.getNumberOfPages === "function" ? doc.internal.getNumberOfPages() : 1);
+    const footerLeft = licTier
+      ? sanitizePdfText("SolidSay v3 | Licensed: " + licTier.toUpperCase() + (licOrg ? " (" + licOrg + ")" : "") + " | 100% Offline Engineering Studio")
+      : "SolidSay v3 | 100% Offline Engineering Studio | Free Core | Pro | Verified | Team & Enterprise";
+
+    for (let p = 1; p <= totalPages; p++) {
+      doc.setPage(p);
+      doc.setDrawColor(220);
+      doc.line(20, 280, 190, 280);
+      doc.setTextColor(130);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      doc.text(footerLeft, 20, 285);
+      doc.text("Page " + p + " of " + totalPages, 190, 285, { align: "right" });
+    }
+
+    const filename = slugifyName(d.presetName || d.gen, "solidsay-report") + "-report.pdf";
+    let pdfBlob = null;
+    try { pdfBlob = doc.output("blob"); } catch (_) {}
+    const pdfArrayBuffer = doc.output("arraybuffer");
 
     return {
       doc: doc,
-      pdfBlob: doc.output("blob"),
-      pdfArrayBuffer: doc.output("arraybuffer")
+      pdfBlob: pdfBlob,
+      pdfArrayBuffer: pdfArrayBuffer,
+      filename: filename,
+      pageCount: totalPages,
+      hasAssumptions: hasAssumptions,
+      hasVerifiedCert: hasVerifiedCert,
+      hasComparison: hasComparison
     };
   }
 
@@ -859,15 +1628,17 @@
   }
 
   return {
-    VERSION: "2.0.0",
+    VERSION: EXPORTERS_VERSION,
     tokenizeSExpr: tokenizeSExpr,
     parseSExprTokens: parseSExprTokens,
     parseKiCadPcb: parseKiCadPcb,
     exportSTL: exportSTL,
+    exportSTEP: exportSTEP,
     generateUSDZ: generateUSDZ,
     bakeThermalGrid512: bakeThermalGrid512,
     encodeRawPNG: encodeRawPNG,
     storeZip: storeZip,
+    exportBatchZip: exportBatchZip,
     exportCTM: exportCTM,
     exportGistSnapshot: exportGistSnapshot,
     generatePDFReport: generatePDFReport,
